@@ -1,0 +1,14 @@
+[package]
+name = "polydb-tui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+futures = "0.3.34"
+mongodb = "3.10.2"
+ratatui = "0.30.2"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.1", features = ["full"] }

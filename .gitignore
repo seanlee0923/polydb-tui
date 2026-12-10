@@ -1,0 +1,47 @@
+# ── Rust 빌드 결과물 ──
+/target
+**/*.rs.bk
+*.pdb
+
+# ── 비밀 정보 / 접속 정보 ──
+# DB 비밀번호, MongoDB URI 등이 들어갈 수 있는 파일들
+.env
+.env.*
+!.env.example
+config.toml
+config.local.toml
+*.local.toml
+connections.toml
+secrets.*
+*.pem
+*.key
+*.crt
+*.p12
+
+# ── 로컬 DB 파일 (테스트용 데이터가 실수로 올라가지 않도록) ──
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# ── 로그 / 임시 파일 ──
+*.log
+*.tmp
+*.swp
+*.swo
+*~
+
+# ── 에디터 / IDE ──
+.vscode/
+.idea/
+*.iml
+.fleet/
+.zed/
+
+# ── OS 생성 파일 ──
+.DS_Store
+Thumbs.db
+desktop.ini
+*:Zone.Identifier
