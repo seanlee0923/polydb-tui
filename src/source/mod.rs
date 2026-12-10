@@ -1,13 +1,15 @@
 //! 데이터 소스 추상화.
 //!
-//! RDB(SQLite 등)와 도큐먼트 DB(MongoDB 등)를 하나의 trait 뒤에 숨겨서
+//! RDB(SQLite, PostgreSQL, MySQL)와 도큐먼트 DB(MongoDB)를 하나의 trait 뒤에 숨겨서
 //! UI 코드는 어떤 DB에 붙어 있는지 몰라도 되도록 한다.
 
 mod mongo;
-mod sqlite;
+mod sql;
 
 pub use mongo::MongoSource;
-pub use sqlite::SqliteSource;
+pub use sql::SqlSource;
+
+use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -19,6 +21,8 @@ pub enum SourceKind {
     Relational,
     /// 컬렉션/도큐먼트 기반
     Document,
+    /// 키-값 기반 (Redis)
+    KeyValue,
 }
 
 /// 쿼리 실행 결과.
@@ -41,7 +45,7 @@ pub enum QueryResult {
 pub trait DataSource: Send + Sync {
     fn kind(&self) -> SourceKind;
 
-    /// 화면에 표시할 연결 이름
+    /// 화면에 표시할 연결 이름 (비밀번호는 가린다)
     fn label(&self) -> String;
 
     /// 테이블 또는 컬렉션 목록
@@ -61,13 +65,68 @@ pub trait DataSource: Send + Sync {
 
 /// 연결 문자열을 보고 적절한 소스를 연다.
 ///
-/// - `mongodb://...` 또는 `mongodb+srv://...` → MongoDB
+/// - `mongodb://...`, `mongodb+srv://...` → MongoDB
+/// - `postgres://...`, `postgresql://...` → PostgreSQL
+/// - `mysql://...`, `mariadb://...` → MySQL
 /// - `sqlite://path` 또는 그냥 파일 경로 → SQLite
-pub async fn connect(target: &str) -> Result<Box<dyn DataSource>> {
-    if target.starts_with("mongodb://") || target.starts_with("mongodb+srv://") {
-        Ok(Box::new(MongoSource::connect(target).await?))
-    } else {
-        let path = target.strip_prefix("sqlite://").unwrap_or(target);
-        Ok(Box::new(SqliteSource::open(path)?))
+pub async fn connect(url: &str) -> Result<Arc<dyn DataSource>> {
+    let scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
+    Ok(match scheme.as_deref() {
+        Some("mongodb" | "mongodb+srv") => Arc::new(MongoSource::connect(url).await?),
+        Some("postgres" | "postgresql") => Arc::new(SqlSource::postgres(url).await?),
+        Some("mysql") => Arc::new(SqlSource::mysql(url).await?),
+        Some("mariadb") => {
+            let url = format!("mysql://{}", &url["mariadb://".len()..]);
+            Arc::new(SqlSource::mysql(&url).await?)
+        }
+        Some("sqlite") => Arc::new(SqlSource::sqlite(&url["sqlite://".len()..]).await?),
+        Some(other) => anyhow::bail!("지원하지 않는 DB 종류입니다: {other}://"),
+        None => Arc::new(SqlSource::sqlite(url).await?),
+    })
+}
+
+/// 연결 문자열에서 비밀번호를 `***`로 가린다.
+/// `postgres://user:pass@host/db` → `postgres://user:***@host/db`
+pub fn redact_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    // userinfo는 첫 번째 '/' 이전의 마지막 '@' 앞부분
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let Some(at) = rest[..authority_end].rfind('@') else {
+        return url.to_string();
+    };
+    let userinfo = &rest[..at];
+    match userinfo.split_once(':') {
+        Some((user, _)) => format!("{scheme}://{user}:***{}", &rest[at..]),
+        None => url.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_password() {
+        assert_eq!(
+            redact_url("postgres://me:s3cr@t@localhost:5432/app"),
+            "postgres://me:***@localhost:5432/app"
+        );
+        assert_eq!(redact_url("mysql://root@localhost/db"), "mysql://root@localhost/db");
+        assert_eq!(redact_url("mongodb://localhost/db"), "mongodb://localhost/db");
+        assert_eq!(redact_url("./file.db"), "./file.db");
+    }
+
+    #[tokio::test]
+    async fn rejects_unknown_scheme() {
+        let err = connect("redis://localhost").await.err().unwrap();
+        assert!(err.to_string().contains("redis"));
+    }
+
+    #[tokio::test]
+    async fn opens_sqlite_by_scheme() {
+        let src = connect("sqlite://:memory:").await.unwrap();
+        assert_eq!(src.kind(), SourceKind::Relational);
     }
 }

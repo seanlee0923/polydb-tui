@@ -1,9 +1,12 @@
+use std::time::Duration;
+
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use mongodb::{
     Client, Database,
-    bson::{Bson, Document},
+    bson::{Bson, Document, doc},
+    options::ClientOptions,
 };
 
 use super::{DataSource, QueryResult, SourceKind};
@@ -14,10 +17,16 @@ pub struct MongoSource {
 
 impl MongoSource {
     pub async fn connect(uri: &str) -> Result<Self> {
-        let client = Client::with_uri_str(uri).await?;
+        let mut options = ClientOptions::parse(uri).await?;
+        // 기본값(30초)은 서버가 없을 때 너무 오래 기다리게 된다.
+        options.server_selection_timeout = Some(Duration::from_secs(5));
+        options.connect_timeout = Some(Duration::from_secs(5));
+        let client = Client::with_options(options)?;
         let db = client.default_database().ok_or_else(|| {
             anyhow!("URI에 데이터베이스 이름이 필요합니다 (예: mongodb://localhost:27017/mydb)")
         })?;
+        // 드라이버는 실제 요청 전까지 연결하지 않으므로, ping으로 연결을 바로 확인한다.
+        db.run_command(doc! { "ping": 1 }).await?;
         Ok(Self { db })
     }
 
