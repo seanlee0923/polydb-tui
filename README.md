@@ -173,4 +173,4 @@ src/
 
 ## 라이선스
 
-[MIT](LICENSE-MIT) 또는 [Apache-2.0](LICENSE-APACHE) 중 원하는 쪽을 선택해서 사용할 수 있습니다.
+[Apache License 2.0](LICENSE)을 따릅니다.

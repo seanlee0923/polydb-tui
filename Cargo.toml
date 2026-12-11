@@ -6,7 +6,7 @@ edition = "2024"
 # homepage is omitted on purpose: it would equal `repository` (cargo lint `redundant_homepage`).
 rust-version = "1.94"
 description = "A vim-style terminal UI for SQL and NoSQL databases: SQLite, PostgreSQL, MySQL/MariaDB, SQL Server, MongoDB and Redis"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 repository = "https://github.com/seanlee0923/polydb-tui"
 readme = "README.md"
 keywords = ["tui", "database", "sql", "mongodb", "vim"]

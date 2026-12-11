@@ -106,7 +106,7 @@ jobs:
           bin=polydb-tui
           if [ "${{ runner.os }}" = "Windows" ]; then bin=polydb-tui.exe; fi
           cp "target/${{ matrix.target }}/release/$bin" "dist/$name/"
-          for f in README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md config.example.toml SECURITY.md; do
+          for f in README.md LICENSE CHANGELOG.md config.example.toml SECURITY.md; do
             if [ -f "$f" ]; then cp "$f" "dist/$name/"; else echo "::warning::$f not found, skipped"; fi
           done
           cd dist

@@ -40,6 +40,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Windows with SHA-256 checksums.
 - `dev/compose.yml` with local PostgreSQL, MySQL, MariaDB, MongoDB, Redis and SQL Server plus
   demo seed data.
-- Dual license: MIT OR Apache-2.0.
+- Licensed under the Apache License 2.0.
 
 [Unreleased]: https://github.com/seanlee0923/polydb-tui/commits/main
