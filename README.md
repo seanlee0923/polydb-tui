@@ -81,12 +81,31 @@ polydb-tui                     # 설정 파일의 연결 목록에서 선택
 limit = 100
 query_timeout_secs = 60
 history = true
+encoding = "utf-8"         # UTF-8이 아닌 텍스트를 읽을 인코딩 (예: cp949)
+export_encoding = "utf-8"  # :w 로 저장하는 CSV/TSV 인코딩 (엑셀용: utf-8-bom)
+timezone = "local"         # 시각 표시·DB 세션 시간대 (UTC, Asia/Seoul, +09:00 ...)
 
 [[connections]]
 name = "prod (읽기 전용)"
 url = "postgres://readonly:${PROD_PG_PASSWORD}@db.internal/app?sslmode=require"
 readonly = true
+timezone = "UTC"           # 연결마다 encoding / timezone 을 따로 줄 수 있습니다
 ```
+
+### 문자셋과 시간대
+
+기본값은 UTF-8과 시스템 시간대이며, 위 설정으로 바꿀 수 있습니다.
+
+- **문자셋**: PostgreSQL·MySQL·MariaDB는 서버가 DB 인코딩(EUC-KR 등)을 UTF-8로 바꿔서 보내고,
+  SQL Server는 컬럼 콜레이션(`Korean_Wansung_CI_AS` 등)으로 디코딩하므로 따로 설정할 필요가 없습니다.
+  `encoding`은 SQLite의 UTF-8이 아닌 TEXT와 Redis 값처럼 원본 바이트를 그대로 받는 경우에만 쓰입니다.
+  BLOB·bytea 같은 바이너리 컬럼은 UTF-8일 때만 글자로, 아니면 `<binary N bytes>`로 보입니다.
+- **시간대**: PostgreSQL `timestamptz`와 MongoDB 날짜는 `timezone`으로 바꿔 오프셋과 함께 보여 줍니다
+  (`2024-01-02 03:04:05 +09:00`). PostgreSQL·MySQL은 세션 시간대도 맞추므로 `now()`, `NOW()`,
+  MySQL `TIMESTAMP`도 같은 시간대로 나옵니다 (MySQL URL에 `?timezone=`을 직접 주면 그쪽이 우선).
+  시간대가 없는 `timestamp`/`DATETIME`은 저장된 값 그대로, SQL Server `datetimeoffset`은 저장된 오프셋 그대로 보입니다.
+- **내보내기**: `:w`의 CSV/TSV는 `export_encoding`으로 저장하고, `:w ++enc=cp949 out.csv`처럼 한 번만 바꿀 수 있습니다.
+  JSON은 표준에 따라 항상 UTF-8입니다.
 
 ## 키 바인딩
 
@@ -105,7 +124,7 @@ readonly = true
 | `/pattern` `n` `N` | 검색 |
 | `D`, `:desc [table]` | 테이블 구조 보기 |
 | `:e <name>` | 테이블/컬렉션 열기 (앞부분만 써도 됨) |
-| `:w file.csv`, `:w! file.json` | 결과 저장 (`!`는 덮어쓰기) |
+| `:w file.csv`, `:w! file.json` | 결과 저장 (`!`는 덮어쓰기, `:w ++enc=utf-8-bom file.csv`로 인코딩 지정) |
 | `:conn [url]` | 연결 선택 화면 / URL로 바로 연결 |
 | `:limit 500`, `:timeout 120` | 가져올 행 수 / 쿼리 시간 제한 변경 |
 | `Esc` | 실행 중인 쿼리 취소 |

@@ -601,7 +601,7 @@ const HELP: &[(&str, &str)] = &[
     ("", "명령"),
     ("/pattern  n N", "검색"),
     (":e <name>  D  :desc", "열기 (앞부분만 써도 됨) / 구조 보기"),
-    (":w file.csv  :w!", "결과 저장 (.csv .tsv .json .jsonl)"),
+    (":w file.csv  :w!", "결과 저장 (.csv .tsv .json .jsonl, ++enc=cp949)"),
     (":conn [url]", "연결 선택 화면 / url로 바로 연결"),
     (":limit n  :timeout s", "가져올 행 수 / 쿼리 시간 제한"),
     (":r  R  :q  q", "새로고침 / 종료 · Esc: 실행 취소"),

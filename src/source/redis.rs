@@ -19,6 +19,7 @@ use redis::{
 };
 
 use super::{DataSource, QueryResult, SourceKind};
+use crate::locale::Locale;
 
 /// 연결 + PING 전체에 허용하는 시간
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -35,10 +36,12 @@ pub struct RedisSource {
     label: String,
     /// `list_containers`/`fetch`에서 알아낸 키 → 타입 ("string", "hash", ...)
     types: Mutex<HashMap<String, String>>,
+    /// 값이 UTF-8이 아닐 때 읽을 인코딩 (키 이름에는 쓰지 않는다)
+    locale: Locale,
 }
 
 impl RedisSource {
-    pub async fn connect(url: &str) -> Result<Self> {
+    pub async fn connect(url: &str, locale: Locale) -> Result<Self> {
         super::install_crypto_provider();
         let client = Client::open(url)
             .map_err(|e| anyhow!("Redis URL을 해석할 수 없습니다: {}", redis_message(&e)))?;
@@ -66,6 +69,7 @@ impl RedisSource {
             conn,
             label,
             types: Mutex::new(HashMap::new()),
+            locale,
         })
     }
 
@@ -103,7 +107,7 @@ impl RedisSource {
             "none" => nil(),
             "string" => match redis::cmd("GET").arg(key).query_async(&mut conn).await? {
                 Value::Nil => nil(),
-                v => rows(&["value"], vec![vec![display(&v)]]),
+                v => rows(&["value"], vec![vec![display(&v, &self.locale)]]),
             },
             "hash" => rows(
                 &["field", "value"],
@@ -120,7 +124,7 @@ impl RedisSource {
                 let data = items
                     .iter()
                     .enumerate()
-                    .map(|(i, v)| vec![i.to_string(), display(v)])
+                    .map(|(i, v)| vec![i.to_string(), display(v, &self.locale)])
                     .collect();
                 rows(&["index", "value"], data)
             }
@@ -132,7 +136,10 @@ impl RedisSource {
                     .arg("WITHSCORES")
                     .query_async(&mut conn)
                     .await?;
-                let data = pairs(&v).into_iter().map(|(m, s)| vec![m, s]).collect();
+                let data = pairs(&v, &self.locale)
+                    .into_iter()
+                    .map(|(m, s)| vec![m, s])
+                    .collect();
                 rows(&["member", "score"], data)
             }
             "stream" => {
@@ -144,7 +151,10 @@ impl RedisSource {
                     .arg(limit)
                     .query_async(&mut conn)
                     .await?;
-                rows(&["id", "fields"], entries.iter().map(stream_entry).collect())
+                rows(
+                    &["id", "fields"],
+                    entries.iter().map(|e| stream_entry(e, &self.locale)).collect(),
+                )
             }
             other => QueryResult::Message(format!("{other} 타입은 아직 지원하지 않습니다")),
         })
@@ -177,7 +187,7 @@ impl RedisSource {
                     break;
                 }
                 if seen.insert(chunk[0].clone()) {
-                    out.push(chunk.iter().map(|b| bytes_text(b)).collect());
+                    out.push(chunk.iter().map(|b| bytes_text(b, &self.locale)).collect());
                 }
             }
             cursor = next;
@@ -274,7 +284,7 @@ impl DataSource for RedisSource {
             cmd.arg(arg.as_slice());
         }
         let value: Value = cmd.query_async(&mut self.conn()).await.map_err(redis_err)?;
-        Ok(value_to_result(value))
+        Ok(value_to_result(value, &self.locale))
     }
 
     fn default_query(&self, container: &str, limit: usize) -> String {
@@ -462,21 +472,18 @@ fn looks_missing(result: &QueryResult) -> bool {
     }
 }
 
-/// 유효한 UTF-8일 때만 문자열로 보여 준다.
-fn bytes_text(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_string(),
-        Err(_) => format!("<binary {} bytes>", bytes.len()),
-    }
+/// UTF-8이면 그대로, 아니면 설정한 인코딩으로 읽어 보고, 안 되면 `<binary N bytes>`.
+fn bytes_text(bytes: &[u8], l: &Locale) -> String {
+    l.text(bytes)
 }
 
 /// 값 하나를 한 줄짜리 텍스트로 (중첩 배열은 `[a, b, [c]]`).
-fn display(value: &Value) -> String {
-    let join = |items: &[Value]| items.iter().map(display).collect::<Vec<_>>().join(", ");
+fn display(value: &Value, l: &Locale) -> String {
+    let join = |items: &[Value]| items.iter().map(|v| display(v, l)).collect::<Vec<_>>().join(", ");
     match value {
         Value::Nil => "(nil)".to_string(),
         Value::Int(n) => n.to_string(),
-        Value::BulkString(bytes) => bytes_text(bytes),
+        Value::BulkString(bytes) => bytes_text(bytes, l),
         Value::SimpleString(s) => s.clone(),
         Value::Okay => "OK".to_string(),
         Value::Array(items) | Value::Set(items) | Value::Push { data: items, .. } => {
@@ -485,12 +492,12 @@ fn display(value: &Value) -> String {
         Value::Map(entries) => {
             let body = entries
                 .iter()
-                .map(|(k, v)| format!("{}: {}", display(k), display(v)))
+                .map(|(k, v)| format!("{}: {}", display(k, l), display(v, l)))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("{{{body}}}")
         }
-        Value::Attribute { data, .. } => display(data),
+        Value::Attribute { data, .. } => display(data, l),
         Value::Double(d) => d.to_string(),
         Value::Boolean(b) => b.to_string(),
         Value::VerbatimString { text, .. } => text.clone(),
@@ -502,43 +509,46 @@ fn display(value: &Value) -> String {
 }
 
 /// `execute` 결과를 화면용으로 바꾼다. 표기는 redis-cli를 따른다.
-fn value_to_result(value: Value) -> QueryResult {
+fn value_to_result(value: Value, l: &Locale) -> QueryResult {
     match value {
         Value::Nil => nil(),
         Value::Int(n) => QueryResult::Message(format!("(integer) {n}")),
         Value::Okay => QueryResult::Message("OK".to_string()),
         Value::SimpleString(s) => QueryResult::Message(s),
-        Value::BulkString(bytes) => rows(&["value"], vec![vec![bytes_text(&bytes)]]),
+        Value::BulkString(bytes) => rows(&["value"], vec![vec![bytes_text(&bytes, l)]]),
         Value::Array(items) | Value::Set(items) | Value::Push { data: items, .. } => {
             let data = items
                 .iter()
                 .enumerate()
-                .map(|(i, v)| vec![(i + 1).to_string(), display(v)])
+                .map(|(i, v)| vec![(i + 1).to_string(), display(v, l)])
                 .collect();
             rows(&["#", "value"], data)
         }
         Value::Map(entries) => {
             let data = entries
                 .iter()
-                .map(|(k, v)| vec![display(k), display(v)])
+                .map(|(k, v)| vec![display(k, l), display(v, l)])
                 .collect();
             rows(&["key", "value"], data)
         }
-        Value::Attribute { data, .. } => value_to_result(*data),
+        Value::Attribute { data, .. } => value_to_result(*data, l),
         Value::Double(d) => QueryResult::Message(format!("(double) {d}")),
         Value::Boolean(b) => QueryResult::Message(format!("({b})")),
         Value::BigNumber(digits) => {
             QueryResult::Message(format!("(big number) {}", String::from_utf8_lossy(&digits)))
         }
         Value::VerbatimString { text, .. } => QueryResult::Message(text),
-        other => QueryResult::Message(display(&other)),
+        other => QueryResult::Message(display(&other, l)),
     }
 }
 
 /// `[k, v, k, v]`(RESP2), `[[k, v], [k, v]]`(RESP3 WITHSCORES), Map 모두 (k, v) 쌍으로.
-fn pairs(value: &Value) -> Vec<(String, String)> {
+fn pairs(value: &Value, l: &Locale) -> Vec<(String, String)> {
     match value {
-        Value::Map(entries) => entries.iter().map(|(k, v)| (display(k), display(v))).collect(),
+        Value::Map(entries) => entries
+            .iter()
+            .map(|(k, v)| (display(k, l), display(v, l)))
+            .collect(),
         Value::Array(items) => {
             let nested =
                 !items.is_empty() && items.iter().all(|i| matches!(i, Value::Array(p) if p.len() == 2));
@@ -546,14 +556,19 @@ fn pairs(value: &Value) -> Vec<(String, String)> {
                 items
                     .iter()
                     .filter_map(|i| match i {
-                        Value::Array(p) => Some((display(&p[0]), display(&p[1]))),
+                        Value::Array(p) => Some((display(&p[0], l), display(&p[1], l))),
                         _ => None,
                     })
                     .collect()
             } else {
                 items
                     .chunks(2)
-                    .map(|c| (display(&c[0]), c.get(1).map(display).unwrap_or_default()))
+                    .map(|c| {
+                        (
+                            display(&c[0], l),
+                            c.get(1).map(|v| display(v, l)).unwrap_or_default(),
+                        )
+                    })
                     .collect()
             }
         }
@@ -562,17 +577,17 @@ fn pairs(value: &Value) -> Vec<(String, String)> {
 }
 
 /// XRANGE 항목 `[id, [k, v, ...]]` → `[id, "k=v k=v"]`
-fn stream_entry(entry: &Value) -> Vec<String> {
+fn stream_entry(entry: &Value, l: &Locale) -> Vec<String> {
     match entry {
         Value::Array(parts) if parts.len() == 2 => {
-            let fields = pairs(&parts[1])
+            let fields = pairs(&parts[1], l)
                 .into_iter()
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect::<Vec<_>>()
                 .join(" ");
-            vec![display(&parts[0]), fields]
+            vec![display(&parts[0], l), fields]
         }
-        other => vec![display(other), String::new()],
+        other => vec![display(other, l), String::new()],
     }
 }
 
@@ -584,6 +599,23 @@ mod tests {
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::{TcpListener, TcpStream},
     };
+
+    #[test]
+    fn non_utf8_values_use_configured_encoding() {
+        let (euc, _, _) = encoding_rs::EUC_KR.encode("한글");
+        let v = Value::BulkString(euc.into_owned());
+        assert_eq!(display(&v), "<binary 4 bytes>");
+        assert_eq!(super::display(&v, &Locale::new("cp949", "UTC").unwrap()), "한글");
+    }
+
+    // 테스트에서는 기본 설정(UTF-8)으로 부른다. glob import보다 이 정의가 우선한다.
+    fn display(v: &Value) -> String {
+        super::display(v, &Locale::default())
+    }
+
+    fn value_to_result(v: Value) -> QueryResult {
+        super::value_to_result(v, &Locale::default())
+    }
 
     fn toks(line: &str) -> Vec<Vec<u8>> {
         tokenize(line).unwrap()
@@ -846,13 +878,16 @@ mod tests {
             ("a".to_string(), "1".to_string()),
             ("b".to_string(), "2.5".to_string()),
         ];
-        assert_eq!(pairs(&flat), expected);
-        assert_eq!(pairs(&nested), expected);
+        assert_eq!(super::pairs(&flat, &Locale::default()), expected);
+        assert_eq!(super::pairs(&nested, &Locale::default()), expected);
         let entry = Value::Array(vec![
             bulk("1-0"),
             Value::Array(vec![bulk("temp"), bulk("21"), bulk("room"), bulk("a")]),
         ]);
-        assert_eq!(stream_entry(&entry), vec!["1-0", "temp=21 room=a"]);
+        assert_eq!(
+            super::stream_entry(&entry, &Locale::default()),
+            vec!["1-0", "temp=21 room=a"]
+        );
     }
 
     #[test]
@@ -946,7 +981,7 @@ mod tests {
     #[tokio::test]
     async fn browses_fake_server() {
         let port = fake_server().await;
-        let src = RedisSource::connect(&format!("redis://127.0.0.1:{port}/0"))
+        let src = RedisSource::connect(&format!("redis://127.0.0.1:{port}/0"), Locale::default())
             .await
             .unwrap();
         assert_eq!(src.kind(), SourceKind::KeyValue);
@@ -1002,7 +1037,7 @@ mod tests {
             listener.local_addr().unwrap().port()
         };
         let started = std::time::Instant::now();
-        let err = RedisSource::connect(&format!("redis://127.0.0.1:{port}"))
+        let err = RedisSource::connect(&format!("redis://127.0.0.1:{port}"), Locale::default())
             .await
             .err()
             .unwrap()
@@ -1023,7 +1058,7 @@ mod tests {
             }
         });
         let started = std::time::Instant::now();
-        let err = RedisSource::connect(&format!("redis://127.0.0.1:{port}"))
+        let err = RedisSource::connect(&format!("redis://127.0.0.1:{port}"), Locale::default())
             .await
             .err()
             .unwrap()
@@ -1042,7 +1077,7 @@ mod tests {
                 drop(socket);
             }
         });
-        let err = RedisSource::connect(&format!("rediss://127.0.0.1:{port}"))
+        let err = RedisSource::connect(&format!("rediss://127.0.0.1:{port}"), Locale::default())
             .await
             .err()
             .unwrap()
@@ -1057,7 +1092,7 @@ mod tests {
         let Ok(url) = std::env::var("POLYDB_TEST_REDIS_URL") else {
             return;
         };
-        let src = RedisSource::connect(&url).await.unwrap();
+        let src = RedisSource::connect(&url, Locale::default()).await.unwrap();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

@@ -13,9 +13,25 @@ limit = 100              # 테이블/컬렉션을 열 때 가져올 행 수 (:li
 query_timeout_secs = 60  # 쿼리 시간 제한, 0이면 제한 없음 (:timeout 으로 변경)
 history = true           # 쿼리 히스토리를 ~/.local/state/polydb-tui/history 에 저장
 
+# 문자셋 (기본 utf-8). DB 서버가 보내는 텍스트는 이미 UTF-8로 바뀌어 오므로 보통 바꿀 필요가 없습니다.
+# UTF-8이 아닌 텍스트(예: CP949로 저장된 옛 SQLite 파일, Redis 값)를 읽을 때만 cp949 등으로 바꾸세요.
+encoding = "utf-8"
+# :w 로 저장하는 CSV/TSV의 인코딩. 엑셀에서 한글이 깨지면 "utf-8-bom", 아주 옛 엑셀이면 "cp949".
+# JSON은 항상 UTF-8입니다. 한 번만 바꾸려면 :w ++enc=utf-8-bom result.csv
+export_encoding = "utf-8"
+# 시간대가 있는 시각(timestamptz, MongoDB 날짜 등)을 보여 줄 시간대이자 DB 세션 시간대.
+# "local"(시스템 시간대), "UTC", "Asia/Seoul", "+09:00" 형식을 쓸 수 있습니다.
+timezone = "local"
+
 [[connections]]
 name = "local sqlite"
 url = "sqlite://./sample.db"
+
+# 연결마다 encoding / timezone 을 따로 줄 수 있습니다.
+[[connections]]
+name = "옛 프로그램 DB (CP949)"
+url = "sqlite://./legacy.db"
+encoding = "cp949"
 
 [[connections]]
 name = "local postgres"

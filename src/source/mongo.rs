@@ -9,14 +9,18 @@ use mongodb::{
     options::ClientOptions,
 };
 
+use chrono::{DateTime, Utc};
+
 use super::{DataSource, QueryResult, SourceKind};
+use crate::locale::{Locale, Zone};
 
 pub struct MongoSource {
     db: Database,
+    locale: Locale,
 }
 
 impl MongoSource {
-    pub async fn connect(uri: &str) -> Result<Self> {
+    pub async fn connect(uri: &str, locale: Locale) -> Result<Self> {
         super::install_crypto_provider();
         let mut options = ClientOptions::parse(uri).await?;
         // 기본값(30초)은 서버가 없을 때 너무 오래 기다리게 된다.
@@ -28,7 +32,7 @@ impl MongoSource {
         })?;
         // 드라이버는 실제 요청 전까지 연결하지 않으므로, ping으로 연결을 바로 확인한다.
         db.run_command(doc! { "ping": 1 }).await?;
-        Ok(Self { db })
+        Ok(Self { db, locale })
     }
 
     async fn find(&self, collection: &str, filter: Document, limit: usize) -> Result<QueryResult> {
@@ -37,9 +41,32 @@ impl MongoSource {
         let mut docs = Vec::new();
         while let Some(doc) = cursor.try_next().await? {
             // ObjectId, Date 등은 relaxed Extended JSON 형태로 변환된다.
-            docs.push(Bson::Document(doc).into_relaxed_extjson());
+            let mut json = Bson::Document(doc).into_relaxed_extjson();
+            localize_dates(&mut json, &self.locale.timezone);
+            docs.push(json);
         }
         Ok(QueryResult::Documents(docs))
+    }
+}
+
+/// `{"$date": "2024-01-01T00:00:00Z"}`(항상 UTC)를 설정한 시간대로 바꾼다.
+/// 오프셋이 붙은 ISO 8601이라 Extended JSON으로도 그대로 유효하다.
+/// 9999년 이후처럼 `{"$numberLong": ...}`로 표현된 날짜는 그대로 둔다.
+fn localize_dates(value: &mut serde_json::Value, zone: &Zone) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.len() == 1
+                && let Some(serde_json::Value::String(s)) = map.get_mut("$date")
+            {
+                if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+                    *s = zone.iso(dt.with_timezone(&Utc));
+                }
+                return;
+            }
+            map.values_mut().for_each(|v| localize_dates(v, zone));
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|v| localize_dates(v, zone)),
+        _ => {}
     }
 }
 
@@ -195,6 +222,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dates_follow_timezone() {
+        let mut v = serde_json::json!({
+            "joined": {"$date": "2024-01-01T18:04:05Z"},
+            "events": [{"at": {"$date": "2024-07-01T00:00:00.5Z"}}],
+            "far": {"$date": {"$numberLong": "253402300800000"}},
+            "note": "2024-01-01T18:04:05Z"
+        });
+        localize_dates(&mut v, &Zone::parse("Asia/Seoul").unwrap());
+        assert_eq!(v["joined"]["$date"], "2024-01-02T03:04:05+09:00");
+        assert_eq!(v["events"][0]["at"]["$date"], "2024-07-01T09:00:00.500+09:00");
+        // 숫자로 표현된 날짜와 일반 문자열은 건드리지 않는다
+        assert_eq!(v["far"]["$date"]["$numberLong"], "253402300800000");
+        assert_eq!(v["note"], "2024-01-01T18:04:05Z");
+
+        let mut utc = serde_json::json!({"$date": "2024-01-01T18:04:05Z"});
+        localize_dates(&mut utc, &Zone::Utc);
+        assert_eq!(utc["$date"], "2024-01-01T18:04:05Z");
+    }
+
+    #[test]
     fn infers_schema_from_samples() {
         let docs = vec![
             doc! { "_id": 1, "name": "kim", "address": { "city": "Seoul" } },
@@ -268,7 +315,9 @@ mod tests {
             eprintln!("POLYDB_TEST_MONGODB_URL가 설정되지 않아 통합 테스트를 건너뜁니다");
             return;
         };
-        let src = MongoSource::connect(&url).await.expect("connect");
+        let src = MongoSource::connect(&url, Locale::new("utf-8", "UTC").unwrap())
+            .await
+            .expect("connect");
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

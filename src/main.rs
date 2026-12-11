@@ -4,6 +4,7 @@ mod config;
 mod export;
 mod history;
 mod input;
+mod locale;
 mod safety;
 mod source;
 mod tree;

@@ -22,6 +22,7 @@ use crate::{
     export,
     history::History,
     input::LineEdit,
+    locale::ExportEncoding,
     safety,
     source::{self, DataSource, QueryResult, SourceKind, redact_url},
     tree::{self, TreeLine},
@@ -219,6 +220,7 @@ impl App {
                     name: redact_url(&url),
                     url,
                     readonly,
+                    ..Default::default()
                 },
             );
             self.picker_state.select(Some(0));
@@ -272,10 +274,13 @@ impl App {
         self.generation += 1;
         let generation = self.generation;
         self.busy = Some(format!("{} 연결 중...", conn.name));
-        let Connection { name, url, readonly } = conn;
+        let locale = self.settings.locale_for(&conn);
+        let Connection {
+            name, url, readonly, ..
+        } = conn;
         let fut = self.timed(async move {
             let url = config::expand_env(&url)?;
-            source::connect(&url).await
+            source::connect(&url, locale?).await
         });
         self.task = Some(self.spawn(async move {
             Msg::Connected {
@@ -1231,7 +1236,7 @@ impl App {
                     self.connect(Connection {
                         name: redact_url(arg),
                         url: arg.to_string(),
-                        readonly: false,
+                        ..Default::default()
                     });
                 }
             }
@@ -1249,11 +1254,27 @@ impl App {
                 }
             }
             "w" | "w!" | "write" | "write!" => {
+                // vim처럼 `:w ++enc=cp949 file.csv` 로 이번 저장만 인코딩을 바꿀 수 있다.
+                let (enc, arg) = match arg.strip_prefix("++enc=") {
+                    Some(rest) => {
+                        let (label, path) = rest.split_once(' ').unwrap_or((rest, ""));
+                        (Some(label), path.trim())
+                    }
+                    None => (None, arg),
+                };
                 if arg.is_empty() {
-                    return self.set_error("사용법: :w <파일.csv|.tsv|.json|.jsonl>");
+                    return self.set_error("사용법: :w [++enc=cp949] <파일.csv|.tsv|.json|.jsonl>");
                 }
+                let encoding = match enc {
+                    Some(label) => ExportEncoding::parse(label),
+                    None => self.settings.export_encoding(),
+                };
+                let encoding = match encoding {
+                    Ok(e) => e,
+                    Err(e) => return self.set_error(format!("{e:#}")),
+                };
                 let path = config::expand_tilde(arg);
-                match export::write(&self.result, &path, cmd.ends_with('!')) {
+                match export::write(&self.result, &path, cmd.ends_with('!'), encoding, enc.is_some()) {
                     Ok(n) => self.set_status(format!("\"{}\" {n}행 저장됨", path.display())),
                     Err(e) => self.set_error(format!("{e:#}")),
                 }
@@ -1552,6 +1573,25 @@ mod tests {
     }
 
     #[test]
+    fn write_command_encoding() {
+        let mut app = browser_with(rows(1));
+        let path = std::env::temp_dir().join(format!("polydb-app-enc-{}.csv", std::process::id()));
+        // ++enc 로 이번 저장만 바꾼다
+        command(&mut app, &format!("w! ++enc=utf-8-bom {}", path.display()));
+        assert!(!app.is_error, "{}", app.status);
+        assert!(std::fs::read(&path).unwrap().starts_with(b"\xEF\xBB\xBFid,"));
+        // 설정값(export_encoding)이 기본으로 쓰인다
+        app.settings.export_encoding = "utf-8-bom".into();
+        command(&mut app, &format!("w! {}", path.display()));
+        assert!(std::fs::read(&path).unwrap().starts_with(b"\xEF\xBB\xBF"));
+        command(&mut app, &format!("w! ++enc=klingon {}", path.display()));
+        assert!(app.is_error && app.status.contains("klingon"), "{}", app.status);
+        command(&mut app, "w ++enc=cp949");
+        assert!(app.is_error && app.status.starts_with("사용법"), "{}", app.status);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn search_wraps_and_repeats() {
         let mut app = browser_with(QueryResult::Empty);
         typed(&mut app, "/user");
@@ -1630,7 +1670,9 @@ mod tests {
 
     async fn connected(readonly: bool) -> App {
         let mut app = browser_with(QueryResult::Empty);
-        let src = source::connect("sqlite://:memory:").await.unwrap();
+        let src = source::connect("sqlite://:memory:", crate::locale::Locale::default())
+            .await
+            .unwrap();
         src.execute(None, "CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (1), (2)")
             .await
             .unwrap();

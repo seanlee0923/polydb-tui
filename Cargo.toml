@@ -17,8 +17,12 @@ exclude = [".github/", "dev/", ".gitignore", ".claude/", "*.db"]
 anyhow = "1.0.105"
 async-trait = "0.1.92"
 base64 = "0.23.1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+chrono-tz = { version = "0.10.4", default-features = false, features = ["std"] }
 csv = "1.4.0"
+encoding_rs = "0.8"
 futures = "0.3.34"
+iana-time-zone = "0.1"
 mongodb = "3.10.2"
 percent-encoding = "2.3.2"
 ratatui = "0.30.2"

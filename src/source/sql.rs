@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use futures::TryStreamExt;
 use sqlx::{
     AssertSqlSafe, Column, Either, Row, TypeInfo, ValueRef,
-    mysql::{MySqlPool, MySqlPoolOptions, MySqlRow},
+    mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlRow},
     postgres::{PgPool, PgPoolOptions, PgRow},
     sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow},
     types::{
@@ -24,6 +24,7 @@ use sqlx::{
 };
 
 use super::{DataSource, QueryResult, SourceKind, redact_url};
+use crate::locale::{Locale, binary};
 
 /// 한 번의 쿼리에서 가져올 최대 행 수 (너무 큰 결과로 메모리가 터지지 않도록)
 const MAX_ROWS: usize = 1000;
@@ -36,7 +37,7 @@ const MAX_ROWS: usize = 1000;
 ///
 /// `fetch_many`는 결과 행(Right)과 영향받은 행 수(Left)를 함께 돌려준다.
 macro_rules! run_raw {
-    ($pool:expr, $sql:expr, $decode:ident) => {{
+    ($pool:expr, $sql:expr, $decode:ident, $locale:expr) => {{
         let mut stream = sqlx::raw_sql(AssertSqlSafe($sql)).fetch_many($pool);
         let mut columns: Vec<String> = Vec::new();
         let mut rows: Vec<Vec<String>> = Vec::new();
@@ -48,7 +49,7 @@ macro_rules! run_raw {
                     if columns.is_empty() {
                         columns = row.columns().iter().map(|c| c.name().to_string()).collect();
                     }
-                    rows.push((0..row.len()).map(|i| $decode(&row, i)).collect());
+                    rows.push((0..row.len()).map(|i| $decode(&row, i, $locale)).collect());
                     if rows.len() >= MAX_ROWS {
                         break;
                     }
@@ -73,6 +74,7 @@ enum Pool {
 pub struct SqlSource {
     pool: Pool,
     label: String,
+    locale: Locale,
 }
 
 /// SQLite 쿼리가 중간에 취소(future drop)되면 인터럽트 플래그를 세운다.
@@ -94,7 +96,7 @@ impl Drop for InterruptOnDrop {
 }
 
 impl SqlSource {
-    pub async fn sqlite(path: &str) -> Result<Self> {
+    pub async fn sqlite(path: &str, locale: Locale) -> Result<Self> {
         let opts = if path == ":memory:" {
             SqliteConnectOptions::from_str("sqlite::memory:")?
         } else {
@@ -127,30 +129,49 @@ impl SqlSource {
         Ok(Self {
             pool: Pool::Sqlite(pool, interrupt),
             label: format!("sqlite: {path}"),
+            locale,
         })
     }
 
-    pub async fn postgres(url: &str) -> Result<Self> {
+    pub async fn postgres(url: &str, locale: Locale) -> Result<Self> {
+        // sqlx는 세션 시간대를 UTC로 고정하므로, now()::timestamp 같은 값도 설정한
+        // 시간대로 나오도록 연결할 때마다 바꾼다. 서버에 없는 시간대 이름이면 UTC로 남는다.
+        let set_zone = locale.timezone.pg_set_statement();
         let pool = PgPoolOptions::new()
             .max_connections(4)
             .acquire_timeout(Duration::from_secs(5))
+            .after_connect(move |conn, _meta| {
+                let set_zone = set_zone.clone();
+                Box::pin(async move {
+                    let _ = sqlx::raw_sql(AssertSqlSafe(set_zone)).execute(&mut *conn).await;
+                    Ok(())
+                })
+            })
             .connect(url)
             .await?;
         Ok(Self {
             pool: Pool::Postgres(pool),
             label: redact_url(url),
+            locale,
         })
     }
 
-    pub async fn mysql(url: &str) -> Result<Self> {
+    pub async fn mysql(url: &str, locale: Locale) -> Result<Self> {
+        let mut options = MySqlConnectOptions::from_str(url)?;
+        // sqlx 기본값은 세션 시간대 +00:00이라 TIMESTAMP와 NOW()가 UTC로 나온다.
+        // URL에 ?timezone= 을 직접 줬으면 그쪽을 따른다.
+        if !has_query_param(url, &["timezone", "time-zone"]) {
+            options = options.timezone(Some(locale.timezone.offset_now()));
+        }
         let pool = MySqlPoolOptions::new()
             .max_connections(4)
             .acquire_timeout(Duration::from_secs(5))
-            .connect(url)
+            .connect_with(options)
             .await?;
         Ok(Self {
             pool: Pool::MySql(pool),
             label: redact_url(url),
+            locale,
         })
     }
 
@@ -164,7 +185,7 @@ impl SqlSource {
                     flag: flag.clone(),
                     done: false,
                 };
-                let result: Result<QueryResult> = run_raw!(&mut *conn, sql, decode_sqlite);
+                let result: Result<QueryResult> = run_raw!(&mut *conn, sql, decode_sqlite, &self.locale);
                 guard.done = true;
                 result.map_err(|e| match e.downcast_ref::<sqlx::Error>() {
                     Some(sqlx::Error::Database(db)) if db.message().contains("interrupted") => {
@@ -173,8 +194,8 @@ impl SqlSource {
                     _ => e,
                 })
             }
-            Pool::Postgres(p) => run_raw!(p, sql, decode_pg),
-            Pool::MySql(p) => run_raw!(p, sql, decode_mysql),
+            Pool::Postgres(p) => run_raw!(p, sql, decode_pg, &self.locale),
+            Pool::MySql(p) => run_raw!(p, sql, decode_mysql, &self.locale),
         }
     }
 
@@ -211,11 +232,14 @@ macro_rules! check_null {
     };
 }
 
-fn decode_sqlite(row: &SqliteRow, i: usize) -> String {
+fn decode_sqlite(row: &SqliteRow, i: usize, locale: &Locale) -> String {
     check_null!(row, i);
     try_types!(row, i; String, i64, f64, bool);
     if let Ok(b) = row.try_get::<Vec<u8>, _>(i) {
-        return bytes_to_string(&b);
+        // SQLite는 값마다 저장 형식이 있다. UTF-8이 아닌 TEXT(예: CP949로 저장한 옛 DB)만
+        // 설정한 인코딩으로 읽고, BLOB은 바이너리로 본다.
+        let is_text = row.try_get_raw(i).is_ok_and(|v| v.type_info().name() == "TEXT");
+        return if is_text { locale.text(&b) } else { binary(&b) };
     }
     unknown(row.columns()[i].type_info().name())
 }
@@ -230,25 +254,33 @@ macro_rules! raw_text {
         if let Ok(raw) = $row.try_get_raw($i)
             && let Ok(bytes) = <&[u8] as sqlx::Decode<$db>>::decode(raw)
         {
-            return bytes_to_string(bytes);
+            // 서버가 UTF-8로 바꿔서 보내므로 인코딩 설정은 필요 없다.
+            return binary(bytes);
         }
     };
 }
 
-fn decode_pg(row: &PgRow, i: usize) -> String {
+fn decode_pg(row: &PgRow, i: usize, locale: &Locale) -> String {
     check_null!(row, i);
+    // timestamptz는 설정한 시간대로 바꾸고 오프셋을 붙여 보여 준다.
+    if row.columns()[i].type_info().name() == "TIMESTAMPTZ"
+        && let Ok(v) = row.try_get::<DateTime<Utc>, _>(i)
+    {
+        return locale.timezone.sql(v);
+    }
     try_types!(row, i;
         String, i16, i32, i64, f32, f64, bool, Decimal,
-        NaiveDateTime, DateTime<Utc>, NaiveDate, NaiveTime, Uuid, JsonValue,
+        NaiveDateTime, NaiveDate, NaiveTime, Uuid, JsonValue,
     );
     if let Ok(b) = row.try_get::<Vec<u8>, _>(i) {
-        return bytes_to_string(&b);
+        return binary(&b);
     }
     raw_text!(row, i, sqlx::Postgres);
     unknown(row.columns()[i].type_info().name())
 }
 
-fn decode_mysql(row: &MySqlRow, i: usize) -> String {
+/// MySQL은 서버가 UTF-8(utf8mb4)로 바꿔서 보내고, TIMESTAMP는 세션 시간대로 오므로 locale을 쓰지 않는다.
+fn decode_mysql(row: &MySqlRow, i: usize, _locale: &Locale) -> String {
     check_null!(row, i);
     // BIT(n)은 텍스트 프로토콜에서도 바이트로 오므로 숫자로 바꾼다.
     if row.columns()[i].type_info().name() == "BIT"
@@ -263,7 +295,7 @@ fn decode_mysql(row: &MySqlRow, i: usize) -> String {
         NaiveDateTime, DateTime<Utc>, NaiveDate, NaiveTime, JsonValue,
     );
     if let Ok(b) = row.try_get::<Vec<u8>, _>(i) {
-        return bytes_to_string(&b);
+        return binary(&b);
     }
     raw_text!(row, i, sqlx::MySql);
     unknown(row.columns()[i].type_info().name())
@@ -280,11 +312,13 @@ fn bit_to_string(bytes: &[u8]) -> String {
         .to_string()
 }
 
-fn bytes_to_string(b: &[u8]) -> String {
-    match std::str::from_utf8(b) {
-        Ok(s) => s.to_string(),
-        Err(_) => format!("<binary {} bytes>", b.len()),
-    }
+/// URL 쿼리 문자열에 주어진 이름의 파라미터가 있는지
+fn has_query_param(url: &str, names: &[&str]) -> bool {
+    url.split_once('?').is_some_and(|(_, query)| {
+        query
+            .split('&')
+            .any(|pair| names.contains(&pair.split('=').next().unwrap_or("")))
+    })
 }
 
 fn unknown(type_name: &str) -> String {
@@ -421,7 +455,7 @@ mod tests {
     use super::*;
 
     async fn sample() -> SqlSource {
-        let src = SqlSource::sqlite(":memory:").await.unwrap();
+        let src = SqlSource::sqlite(":memory:", Locale::default()).await.unwrap();
         src.execute(
             None,
             "CREATE TABLE users (id INTEGER, name TEXT, score REAL, data BLOB);
@@ -481,7 +515,7 @@ mod tests {
 
     #[tokio::test]
     async fn describes_sqlite_table() {
-        let src = SqlSource::sqlite(":memory:").await.unwrap();
+        let src = SqlSource::sqlite(":memory:", Locale::default()).await.unwrap();
         src.execute(
             None,
             "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT 'x', note TEXT)",
@@ -516,9 +550,49 @@ mod tests {
     #[tokio::test]
     async fn missing_sqlite_file_is_an_error() {
         let path = std::env::temp_dir().join(format!("polydb-missing-{}.db", std::process::id()));
-        let err = SqlSource::sqlite(path.to_str().unwrap()).await.err().unwrap();
+        let err = SqlSource::sqlite(path.to_str().unwrap(), Locale::default())
+            .await
+            .err()
+            .unwrap();
         assert!(err.to_string().contains("SQLite 파일이 없습니다"));
         assert!(!path.exists(), "must not create the file");
+    }
+
+    #[tokio::test]
+    async fn non_utf8_text_uses_configured_encoding() {
+        let (euc, _, _) = encoding_rs::EUC_KR.encode("한글");
+        let hex: String = euc.iter().map(|b| format!("{b:02X}")).collect();
+        // CAST(blob AS TEXT)로 UTF-8이 아닌 TEXT 값을 만든다 (옛 프로그램이 CP949로 저장한 DB처럼)
+        let sql = format!("SELECT CAST(X'{hex}' AS TEXT) AS t, X'DEADBEEF' AS b");
+
+        let utf8 = SqlSource::sqlite(":memory:", Locale::default()).await.unwrap();
+        let rows = |r| match r {
+            QueryResult::Rows { rows, .. } => rows,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            rows(utf8.execute(None, &sql).await.unwrap()),
+            vec![vec!["<binary 4 bytes>", "<binary 4 bytes>"]]
+        );
+
+        let cp949 = SqlSource::sqlite(":memory:", Locale::new("cp949", "UTC").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(cp949.execute(None, &sql).await.unwrap()),
+            vec![vec!["한글", "<binary 4 bytes>"]]
+        );
+    }
+
+    #[test]
+    fn query_params() {
+        assert!(has_query_param("mysql://h/db?timezone=%2B09:00", &["timezone"]));
+        assert!(has_query_param(
+            "mysql://h/db?ssl-mode=x&time-zone=UTC",
+            &["timezone", "time-zone"]
+        ));
+        assert!(!has_query_param("mysql://h/db?charset=utf8mb4", &["timezone"]));
+        assert!(!has_query_param("mysql://h/timezone", &["timezone"]));
     }
 
     #[test]
@@ -574,7 +648,8 @@ mod tests {
             "c_timestamptz",
             "timestamptz",
             "'2024-01-02 03:04:05+09'",
-            "2024-01-01 18:04:05 UTC",
+            // 통합 테스트는 timezone = "Asia/Seoul" 로 연결한다
+            "2024-01-02 03:04:05 +09:00",
         ),
         (
             "c_uuid",
@@ -688,7 +763,8 @@ mod tests {
     async fn check_live_sql(url: &str, cases: &[Case], table_options: &str, update_value: &str) {
         use futures::FutureExt;
 
-        let src = super::super::connect(url).await.expect("connect");
+        let locale = Locale::new("utf-8", "Asia/Seoul").unwrap();
+        let src = super::super::connect(url, locale).await.expect("connect");
         let table = unique_table();
         let defs: Vec<String> = cases.iter().map(|(c, t, _, _)| format!("{c} {t}")).collect();
         let create = format!(

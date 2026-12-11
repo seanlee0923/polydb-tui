@@ -16,6 +16,8 @@ pub use sql::SqlSource;
 
 use std::sync::Arc;
 
+use crate::locale::Locale;
+
 use anyhow::Result;
 use async_trait::async_trait;
 
@@ -82,22 +84,25 @@ pub trait DataSource: Send + Sync {
 /// - `mssql://...`, `sqlserver://...` → SQL Server
 /// - `redis://...`, `rediss://...`(TLS) → Redis
 /// - `sqlite://path` 또는 그냥 파일 경로 → SQLite
-pub async fn connect(url: &str) -> Result<Arc<dyn DataSource>> {
+///
+/// `locale`은 UTF-8이 아닌 값을 읽을 인코딩과 시각을 보여 줄 시간대다.
+/// SQL Server는 컬럼 콜레이션으로 문자열을 디코딩하고 `datetimeoffset`은 저장된 오프셋 그대로 보여 주므로 쓰지 않는다.
+pub async fn connect(url: &str, locale: Locale) -> Result<Arc<dyn DataSource>> {
     install_crypto_provider();
     let scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
     Ok(match scheme.as_deref() {
-        Some("mongodb" | "mongodb+srv") => Arc::new(MongoSource::connect(url).await?),
-        Some("postgres" | "postgresql") => Arc::new(SqlSource::postgres(url).await?),
-        Some("mysql") => Arc::new(SqlSource::mysql(url).await?),
+        Some("mongodb" | "mongodb+srv") => Arc::new(MongoSource::connect(url, locale).await?),
+        Some("postgres" | "postgresql") => Arc::new(SqlSource::postgres(url, locale).await?),
+        Some("mysql") => Arc::new(SqlSource::mysql(url, locale).await?),
         Some("mariadb") => {
             let url = format!("mysql://{}", &url["mariadb://".len()..]);
-            Arc::new(SqlSource::mysql(&url).await?)
+            Arc::new(SqlSource::mysql(&url, locale).await?)
         }
-        Some("redis" | "rediss") => Arc::new(RedisSource::connect(url).await?),
+        Some("redis" | "rediss") => Arc::new(RedisSource::connect(url, locale).await?),
         Some("mssql" | "sqlserver") => Arc::new(MssqlSource::connect(url).await?),
-        Some("sqlite") => Arc::new(SqlSource::sqlite(&url["sqlite://".len()..]).await?),
+        Some("sqlite") => Arc::new(SqlSource::sqlite(&url["sqlite://".len()..], locale).await?),
         Some(other) => anyhow::bail!("지원하지 않는 DB 종류입니다: {other}://"),
-        None => Arc::new(SqlSource::sqlite(url).await?),
+        None => Arc::new(SqlSource::sqlite(url, locale).await?),
     })
 }
 
@@ -151,13 +156,16 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_unknown_scheme() {
-        let err = connect("cassandra://localhost").await.err().unwrap();
+        let err = connect("cassandra://localhost", Locale::default())
+            .await
+            .err()
+            .unwrap();
         assert!(err.to_string().contains("cassandra"));
     }
 
     #[tokio::test]
     async fn opens_sqlite_by_scheme() {
-        let src = connect("sqlite://:memory:").await.unwrap();
+        let src = connect("sqlite://:memory:", Locale::default()).await.unwrap();
         assert_eq!(src.kind(), SourceKind::Relational);
     }
 }

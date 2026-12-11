@@ -32,6 +32,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cancelled with `Esc`; cancelled SQLite queries are interrupted inside SQLite.
 - Values that have no dedicated decoder (PostgreSQL interval, inet, arrays, enums, `infinity`;
   MySQL long `TIME`, `BIT`) are shown as the server's text representation instead of `<TYPE>`.
+- Character set and time zone settings, with UTF-8 and the system time zone as defaults:
+  `encoding` (for non-UTF-8 text such as CP949 SQLite files and Redis values), `export_encoding`
+  (`utf-8-bom` for Excel, `cp949`, ...; `:w ++enc=...` for a single write) and `timezone`
+  (`local`, `UTC`, `Asia/Seoul`, `+09:00`), each overridable per connection. PostgreSQL
+  `timestamptz` and MongoDB dates are shown in that zone with an offset, and PostgreSQL/MySQL
+  sessions use it so `now()` and MySQL `TIMESTAMP` match.
 - Connection list in a config file (`~/.config/polydb-tui/config.toml`, `-c/--config`) with
   `${ENV_VAR}` expansion and a picker; passwords are masked everywhere in the UI.
 - Live integration tests for every backend, enabled with `POLYDB_TEST_*_URL` environment variables.

@@ -5,11 +5,15 @@
 //! limit = 100              # 테이블을 열 때 가져올 행 수
 //! query_timeout_secs = 60  # 0이면 제한 없음
 //! history = true           # 쿼리 히스토리 저장 여부
+//! encoding = "utf-8"        # UTF-8이 아닌 값을 읽을 인코딩 (예: cp949)
+//! export_encoding = "utf-8" # :w 로 저장하는 CSV/TSV 인코딩 (엑셀용: utf-8-bom)
+//! timezone = "local"        # 시각 표시·DB 세션 시간대 (예: UTC, Asia/Seoul, +09:00)
 //!
 //! [[connections]]
 //! name = "prod (읽기 전용)"
 //! url = "postgres://me:${PG_PASSWORD}@db.internal:5432/app"
 //! readonly = true
+//! timezone = "UTC"          # 연결마다 encoding / timezone 을 따로 줄 수 있다
 //! ```
 //!
 //! 비밀번호는 파일에 직접 쓰지 말고 `${ENV_VAR}` 형태로 환경 변수에서 읽는 것을 권장한다.
@@ -18,6 +22,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+
+use crate::locale::{ExportEncoding, Locale};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +40,12 @@ pub struct Settings {
     pub limit: usize,
     pub query_timeout_secs: u64,
     pub history: bool,
+    /// UTF-8로 읽을 수 없는 값을 다시 읽어 볼 인코딩
+    pub encoding: String,
+    /// `:w`로 저장하는 CSV/TSV의 인코딩
+    pub export_encoding: String,
+    /// 시각을 보여 줄 시간대 (`local`, `UTC`, `Asia/Seoul`, `+09:00`)
+    pub timezone: String,
 }
 
 impl Default for Settings {
@@ -42,11 +54,14 @@ impl Default for Settings {
             limit: 100,
             query_timeout_secs: 60,
             history: true,
+            encoding: "utf-8".to_string(),
+            export_encoding: "utf-8".to_string(),
+            timezone: "local".to_string(),
         }
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Connection {
     pub name: String,
@@ -54,6 +69,26 @@ pub struct Connection {
     /// true면 쓰기 쿼리를 막는다.
     #[serde(default)]
     pub readonly: bool,
+    /// 이 연결에서만 쓸 인코딩 (없으면 settings.encoding)
+    #[serde(default)]
+    pub encoding: Option<String>,
+    /// 이 연결에서만 쓸 시간대 (없으면 settings.timezone)
+    #[serde(default)]
+    pub timezone: Option<String>,
+}
+
+impl Settings {
+    /// 연결에 적용할 인코딩·시간대 (연결별 설정이 있으면 그쪽이 우선)
+    pub fn locale_for(&self, conn: &Connection) -> Result<Locale> {
+        Locale::new(
+            conn.encoding.as_deref().unwrap_or(&self.encoding),
+            conn.timezone.as_deref().unwrap_or(&self.timezone),
+        )
+    }
+
+    pub fn export_encoding(&self) -> Result<ExportEncoding> {
+        ExportEncoding::parse(&self.export_encoding)
+    }
 }
 
 impl Config {
@@ -77,6 +112,18 @@ impl Config {
         let cfg: Self = toml::from_str(text)?;
         if cfg.settings.limit == 0 {
             bail!("settings.limit 은 1 이상이어야 합니다");
+        }
+        // 잘못된 인코딩·시간대 이름은 연결할 때가 아니라 시작할 때 알려 준다.
+        cfg.settings
+            .export_encoding()
+            .context("settings.export_encoding")?;
+        cfg.settings
+            .locale_for(&Connection::default())
+            .context("settings.encoding / settings.timezone")?;
+        for conn in &cfg.connections {
+            cfg.settings
+                .locale_for(conn)
+                .with_context(|| format!("connections \"{}\"", conn.name))?;
         }
         Ok(cfg)
     }
@@ -199,6 +246,49 @@ mod tests {
     fn rejects_typos_and_bad_values() {
         assert!(Config::parse("[[connections]]\nname = \"a\"\nurl = \"x\"\nreadOnly = true").is_err());
         assert!(Config::parse("[settings]\nlimit = 0").is_err());
+        assert!(Config::parse("[settings]\nencoding = \"klingon\"").is_err());
+        assert!(Config::parse("[settings]\nexport_encoding = \"utf-16le\"").is_err());
+        assert!(Config::parse("[settings]\ntimezone = \"Mars/Olympus\"").is_err());
+        let err =
+            Config::parse("[[connections]]\nname = \"old\"\nurl = \"x\"\ntimezone = \"nope\"").unwrap_err();
+        assert!(format!("{err:#}").contains("\"old\""), "{err:#}");
+    }
+
+    #[test]
+    fn locale_defaults_and_overrides() {
+        let cfg = Config::parse(
+            r#"
+            [settings]
+            encoding = "cp949"
+            timezone = "Asia/Seoul"
+            export_encoding = "utf-8-bom"
+
+            [[connections]]
+            name = "default"
+            url = "x"
+
+            [[connections]]
+            name = "override"
+            url = "y"
+            encoding = "utf-8"
+            timezone = "UTC"
+            "#,
+        )
+        .unwrap();
+        let s = &cfg.settings;
+        let base = s.locale_for(&cfg.connections[0]).unwrap();
+        assert_eq!(base, Locale::new("euc-kr", "Asia/Seoul").unwrap());
+        let over = s.locale_for(&cfg.connections[1]).unwrap();
+        assert_eq!(over, Locale::new("utf-8", "UTC").unwrap());
+        assert_eq!(
+            s.export_encoding().unwrap(),
+            ExportEncoding::parse("utf-8-bom").unwrap()
+        );
+
+        // 아무것도 안 쓰면 UTF-8, 시스템 시간대
+        let d = Settings::default();
+        assert_eq!(d.locale_for(&Connection::default()).unwrap(), Locale::default());
+        assert!(d.export_encoding().unwrap().is_plain_utf8());
     }
 
     #[test]
