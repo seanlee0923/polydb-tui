@@ -1,0 +1,165 @@
+name: Release
+
+# `v0.1.0` 같은 태그를 push하면 각 플랫폼 바이너리를 만들어 GitHub Release에 올린다.
+#   git tag v0.1.0 && git push origin v0.1.0
+# 태그에 `-`가 들어가면 (예: v0.2.0-rc.1) pre-release로 표시한다.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build, e.g. v0.1.0"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            smoke: true
+          # 의존성이 전부 rustls 기반이라 (OpenSSL 없음) musl 정적 빌드가 된다.
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            musl: true
+            smoke: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            cross: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            smoke: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            smoke: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Check tag matches Cargo.toml version
+        shell: bash
+        run: |
+          crate_version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n1)
+          if [ "${TAG#v}" != "$crate_version" ]; then
+            echo "Tag $TAG does not match Cargo.toml version $crate_version" >&2
+            exit 1
+          fi
+          echo "VERSION=$crate_version" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install musl-tools
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Install cross
+        if: matrix.cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      - name: Build
+        shell: bash
+        env:
+          # musl 타깃의 C 코드(번들 SQLite, ring)는 musl-gcc로 컴파일한다.
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            cross build --release --locked --target ${{ matrix.target }}
+          else
+            cargo build --release --locked --target ${{ matrix.target }}
+          fi
+
+      - name: Smoke test
+        if: matrix.smoke
+        shell: bash
+        run: ./target/${{ matrix.target }}/release/polydb-tui --help
+
+      - name: Package
+        shell: bash
+        run: |
+          name="polydb-tui-${VERSION}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          bin=polydb-tui
+          if [ "${{ runner.os }}" = "Windows" ]; then bin=polydb-tui.exe; fi
+          cp "target/${{ matrix.target }}/release/$bin" "dist/$name/"
+          for f in README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md config.example.toml SECURITY.md; do
+            if [ -f "$f" ]; then cp "$f" "dist/$name/"; else echo "::warning::$f not found, skipped"; fi
+          done
+          cd dist
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            archive="$name.zip"
+            7z a -tzip "$archive" "$name" >/dev/null
+          else
+            archive="$name.tar.gz"
+            tar -czf "$archive" "$name"
+          fi
+          if command -v sha256sum >/dev/null; then
+            sha256sum "$archive" > "$archive.sha256"
+          else
+            shasum -a 256 "$archive" > "$archive.sha256"
+          fi
+          cat "$archive.sha256"
+          echo "ARCHIVE=dist/$archive" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: |
+            ${{ env.ARCHIVE }}
+            ${{ env.ARCHIVE }}.sha256
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Combine checksums
+        working-directory: dist
+        run: |
+          cat *.sha256 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          ls -l
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: polydb-tui ${{ env.TAG }}
+          generate_release_notes: true
+          prerelease: ${{ contains(env.TAG, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256
+            dist/SHA256SUMS

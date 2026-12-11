@@ -44,6 +44,22 @@ pub fn all_paths(doc: &Value) -> HashSet<String> {
     all
 }
 
+/// 경로가 가리키는 값 (복사용)
+pub fn value_at<'a>(doc: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut cur = doc;
+    for key in path.split(SEP).skip(1) {
+        cur = match cur {
+            Value::Object(o) => o.get(key)?,
+            Value::Array(a) => {
+                let idx = key.strip_prefix('[')?.strip_suffix(']')?.parse::<usize>().ok()?;
+                a.get(idx)?
+            }
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
 /// 부모 줄의 경로. 최상위 필드면 `None`.
 pub fn parent_path(path: &str) -> Option<&str> {
     let idx = path.rfind(SEP)?;
@@ -193,8 +209,28 @@ mod tests {
     }
 
     #[test]
+    fn finds_value_by_path() {
+        let d = doc();
+        let lines = flatten(&d, &all_paths(&d));
+        let tags1 = lines.iter().find(|l| l.key == "[1]").unwrap();
+        assert_eq!(value_at(&d, &tags1.path), Some(&json!("b")));
+        let address = lines.iter().find(|l| l.key == "address").unwrap();
+        assert_eq!(
+            value_at(&d, &address.path),
+            Some(&json!({"city": "Seoul", "zip": null}))
+        );
+        assert_eq!(
+            parent_path(&tags1.path),
+            Some(lines.iter().find(|l| l.key == "tags").unwrap().path.as_str())
+        );
+    }
+
+    #[test]
     fn short_values() {
-        assert_eq!(short_value(&json!({"$date": "2024-01-01T00:00:00Z"})), "Date(2024-01-01T00:00:00Z)");
+        assert_eq!(
+            short_value(&json!({"$date": "2024-01-01T00:00:00Z"})),
+            "Date(2024-01-01T00:00:00Z)"
+        );
         assert_eq!(short_value(&json!({"a": 1, "b": 2})), "{2 fields}");
         assert_eq!(short_value(&json!("x")), "x");
     }

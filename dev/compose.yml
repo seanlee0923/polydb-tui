@@ -1,0 +1,95 @@
+# 로컬 개발/통합 테스트용 DB 모음. 사용법은 dev/README.md 참고.
+#
+#   docker compose -f dev/compose.yml up -d
+#
+# 비밀번호는 모두 개발 전용입니다 (DEV ONLY). 실제 환경에 재사용하지 마세요.
+# 기본 포트와 겹치지 않도록 호스트 포트는 5xxxx 대역을 쓴다.
+
+name: polydb-dev
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: polydb
+      POSTGRES_PASSWORD: polydb_dev_only
+      POSTGRES_DB: polydb_dev
+    ports: ["55432:5432"]
+    volumes:
+      - ./seed/postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U polydb -d polydb_dev"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: polydb_dev_only
+      MYSQL_DATABASE: polydb_dev
+    ports: ["53306:3306"]
+    volumes:
+      - ./seed/mysql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -ppolydb_dev_only"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+
+  # MariaDB도 같은 MySQL 시드 스크립트를 쓴다.
+  mariadb:
+    image: mariadb:11
+    environment:
+      MARIADB_ROOT_PASSWORD: polydb_dev_only
+      MARIADB_DATABASE: polydb_dev
+    ports: ["53307:3306"]
+    volumes:
+      - ./seed/mysql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+
+  mongo:
+    image: mongo:7
+    environment:
+      # initdb.d 스크립트의 기본 db
+      MONGO_INITDB_DATABASE: polydb_dev
+    ports: ["57017:27017"]
+    volumes:
+      - ./seed/mongo:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --eval 'db.adminCommand({ping:1}).ok' || exit 1"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  redis:
+    image: redis:7
+    ports: ["56379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    # Apple Silicon에서는 에뮬레이션(Rosetta)으로 돈다.
+    platform: linux/amd64
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      # SQL Server 복잡도 규칙(대/소문자, 숫자, 기호)을 만족하는 개발 전용 비밀번호
+      MSSQL_SA_PASSWORD: PolyDb_Dev_Only_1
+    ports: ["51433:1433"]
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P "$$MSSQL_SA_PASSWORD" -Q "SELECT 1" || exit 1
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s

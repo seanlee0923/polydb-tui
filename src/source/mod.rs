@@ -1,12 +1,17 @@
 //! 데이터 소스 추상화.
 //!
-//! RDB(SQLite, PostgreSQL, MySQL)와 도큐먼트 DB(MongoDB)를 하나의 trait 뒤에 숨겨서
-//! UI 코드는 어떤 DB에 붙어 있는지 몰라도 되도록 한다.
+//! RDB(SQLite, PostgreSQL, MySQL, SQL Server), 도큐먼트 DB(MongoDB), 키-값 DB(Redis)를
+//! 하나의 trait 뒤에 숨겨서 UI 코드는 어떤 DB에 붙어 있는지 몰라도 되도록 한다.
 
 mod mongo;
+mod mssql;
+mod redis;
 mod sql;
 
 pub use mongo::MongoSource;
+pub use mssql::MssqlSource;
+// `redis` 크레이트와 이름이 겹치므로 self:: 로 이 모듈임을 분명히 한다.
+pub use self::redis::RedisSource;
 pub use sql::SqlSource;
 
 use std::sync::Arc;
@@ -61,6 +66,12 @@ pub trait DataSource: Send + Sync {
 
     /// 테이블/컬렉션을 열었을 때 입력창에 미리 채워 둘 기본 쿼리
     fn default_query(&self, container: &str, limit: usize) -> String;
+
+    /// 테이블 구조 (컬럼, 타입 등). 도큐먼트 DB는 샘플에서 추론한다.
+    async fn describe(&self, container: &str) -> Result<QueryResult> {
+        let _ = container;
+        anyhow::bail!("이 DB는 구조 보기를 지원하지 않습니다")
+    }
 }
 
 /// 연결 문자열을 보고 적절한 소스를 연다.
@@ -68,8 +79,11 @@ pub trait DataSource: Send + Sync {
 /// - `mongodb://...`, `mongodb+srv://...` → MongoDB
 /// - `postgres://...`, `postgresql://...` → PostgreSQL
 /// - `mysql://...`, `mariadb://...` → MySQL
+/// - `mssql://...`, `sqlserver://...` → SQL Server
+/// - `redis://...`, `rediss://...`(TLS) → Redis
 /// - `sqlite://path` 또는 그냥 파일 경로 → SQLite
 pub async fn connect(url: &str) -> Result<Arc<dyn DataSource>> {
+    install_crypto_provider();
     let scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
     Ok(match scheme.as_deref() {
         Some("mongodb" | "mongodb+srv") => Arc::new(MongoSource::connect(url).await?),
@@ -79,10 +93,24 @@ pub async fn connect(url: &str) -> Result<Arc<dyn DataSource>> {
             let url = format!("mysql://{}", &url["mariadb://".len()..]);
             Arc::new(SqlSource::mysql(&url).await?)
         }
+        Some("redis" | "rediss") => Arc::new(RedisSource::connect(url).await?),
+        Some("mssql" | "sqlserver") => Arc::new(MssqlSource::connect(url).await?),
         Some("sqlite") => Arc::new(SqlSource::sqlite(&url["sqlite://".len()..]).await?),
         Some(other) => anyhow::bail!("지원하지 않는 DB 종류입니다: {other}://"),
         None => Arc::new(SqlSource::sqlite(url).await?),
     })
+}
+
+/// rustls의 프로세스 기본 암호화 백엔드를 aws-lc-rs(양자내성 키 교환 지원)로 정한다.
+///
+/// 의존성들이 ring과 aws-lc-rs를 둘 다 켜기 때문에 rustls가 기본값을 스스로 고르지 못하고,
+/// 기본값에 의존하는 드라이버(redis 등)가 TLS 연결 시 패닉한다. 여러 번 불려도 안전하다.
+pub fn install_crypto_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // 이미 다른 곳에서 설치했다면 그 값을 그대로 쓴다.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
 }
 
 /// 연결 문자열에서 비밀번호를 `***`로 가린다.
@@ -113,15 +141,18 @@ mod tests {
             redact_url("postgres://me:s3cr@t@localhost:5432/app"),
             "postgres://me:***@localhost:5432/app"
         );
-        assert_eq!(redact_url("mysql://root@localhost/db"), "mysql://root@localhost/db");
+        assert_eq!(
+            redact_url("mysql://root@localhost/db"),
+            "mysql://root@localhost/db"
+        );
         assert_eq!(redact_url("mongodb://localhost/db"), "mongodb://localhost/db");
         assert_eq!(redact_url("./file.db"), "./file.db");
     }
 
     #[tokio::test]
     async fn rejects_unknown_scheme() {
-        let err = connect("redis://localhost").await.err().unwrap();
-        assert!(err.to_string().contains("redis"));
+        let err = connect("cassandra://localhost").await.err().unwrap();
+        assert!(err.to_string().contains("cassandra"));
     }
 
     #[tokio::test]

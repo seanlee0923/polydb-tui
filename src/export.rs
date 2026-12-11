@@ -1,0 +1,194 @@
+//! 쿼리 결과 내보내기 (`:w result.csv`, `:w result.json`, `:w result.jsonl`).
+
+use std::{collections::BTreeSet, fs, path::Path};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value};
+
+use crate::source::QueryResult;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Csv,
+    Tsv,
+    Json,
+    JsonLines,
+}
+
+impl Format {
+    pub fn from_path(path: &Path) -> Result<Self> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        Ok(match ext.as_str() {
+            "csv" => Self::Csv,
+            "tsv" => Self::Tsv,
+            "json" => Self::Json,
+            "jsonl" | "ndjson" => Self::JsonLines,
+            _ => bail!("확장자로 형식을 알 수 없습니다 (.csv .tsv .json .jsonl 지원)"),
+        })
+    }
+}
+
+/// 결과를 파일로 저장하고, 저장한 행 수를 돌려준다.
+/// `force`가 아니면 기존 파일을 덮어쓰지 않는다 (vim `:w` / `:w!`).
+pub fn write(result: &QueryResult, path: &Path, force: bool) -> Result<usize> {
+    if path.exists() && !force {
+        bail!("E13: File exists (덮어쓰려면 :w! 사용)");
+    }
+    let format = Format::from_path(path)?;
+    let (bytes, count) = render(result, format)?;
+    fs::write(path, bytes).with_context(|| format!("{} 에 쓸 수 없습니다", path.display()))?;
+    Ok(count)
+}
+
+pub fn render(result: &QueryResult, format: Format) -> Result<(Vec<u8>, usize)> {
+    let (columns, rows) = table(result)?;
+    let count = rows.len();
+    let bytes = match format {
+        Format::Csv | Format::Tsv => {
+            let mut w = csv::WriterBuilder::new()
+                .delimiter(if format == Format::Tsv { b'\t' } else { b',' })
+                .from_writer(Vec::new());
+            w.write_record(&columns)?;
+            for row in &rows {
+                w.write_record(row)?;
+            }
+            w.into_inner().map_err(|e| anyhow::anyhow!("{e}"))?
+        }
+        Format::Json | Format::JsonLines => {
+            let objects = objects(result)?;
+            if format == Format::Json {
+                serde_json::to_vec_pretty(&objects)?
+            } else {
+                let mut out = Vec::new();
+                for o in &objects {
+                    serde_json::to_writer(&mut out, o)?;
+                    out.push(b'\n');
+                }
+                out
+            }
+        }
+    };
+    Ok((bytes, count))
+}
+
+/// 결과를 표 형태로. 도큐먼트는 최상위 필드를 컬럼으로 펼치고, 중첩 값은 JSON 문자열로 쓴다.
+pub fn table(result: &QueryResult) -> Result<(Vec<String>, Vec<Vec<String>>)> {
+    match result {
+        QueryResult::Rows { columns, rows } => Ok((columns.clone(), rows.clone())),
+        QueryResult::Documents(docs) => {
+            let mut keys: Vec<String> = Vec::new();
+            let mut seen = BTreeSet::new();
+            for d in docs {
+                if let Some(o) = d.as_object() {
+                    for k in o.keys() {
+                        if seen.insert(k.clone()) {
+                            keys.push(k.clone());
+                        }
+                    }
+                }
+            }
+            let rows = docs
+                .iter()
+                .map(|d| {
+                    keys.iter()
+                        .map(|k| d.get(k).map(cell).unwrap_or_default())
+                        .collect()
+                })
+                .collect();
+            Ok((keys, rows))
+        }
+        _ => bail!("내보낼 결과가 없습니다"),
+    }
+}
+
+fn objects(result: &QueryResult) -> Result<Vec<Value>> {
+    match result {
+        QueryResult::Documents(docs) => Ok(docs.clone()),
+        QueryResult::Rows { columns, rows } => Ok(rows
+            .iter()
+            .map(|r| {
+                let mut m = Map::new();
+                for (c, v) in columns.iter().zip(r) {
+                    m.insert(c.clone(), Value::String(v.clone()));
+                }
+                Value::Object(m)
+            })
+            .collect()),
+        _ => bail!("내보낼 결과가 없습니다"),
+    }
+}
+
+/// 셀 하나를 문자열로 (문자열은 따옴표 없이, 나머지는 JSON)
+pub fn cell(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn rows() -> QueryResult {
+        QueryResult::Rows {
+            columns: vec!["id".into(), "note".into()],
+            rows: vec![
+                vec!["1".into(), "hello, \"world\"".into()],
+                vec!["2".into(), "줄\n바꿈".into()],
+            ],
+        }
+    }
+
+    #[test]
+    fn csv_quotes_properly() {
+        let (bytes, n) = render(&rows(), Format::Csv).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "id,note\n1,\"hello, \"\"world\"\"\"\n2,\"줄\n바꿈\"\n"
+        );
+    }
+
+    #[test]
+    fn documents_flatten_to_columns() {
+        let docs = QueryResult::Documents(vec![json!({"a": 1, "b": {"x": 1}}), json!({"c": "s", "a": null})]);
+        let (cols, rows) = table(&docs).unwrap();
+        assert_eq!(cols, vec!["a", "b", "c"]);
+        assert_eq!(rows[0], vec!["1", "{\"x\":1}", ""]);
+        assert_eq!(rows[1], vec!["", "", "s"]);
+    }
+
+    #[test]
+    fn json_lines() {
+        let (bytes, _) = render(&rows(), Format::JsonLines).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        assert!(text.starts_with(r#"{"id":"1","note":"hello, \"world\""}"#));
+    }
+
+    #[test]
+    fn refuses_overwrite_without_force() {
+        let path = std::env::temp_dir().join(format!("polydb-export-{}.csv", std::process::id()));
+        write(&rows(), &path, true).unwrap();
+        assert!(
+            write(&rows(), &path, false)
+                .unwrap_err()
+                .to_string()
+                .starts_with("E13")
+        );
+        assert_eq!(write(&rows(), &path, true).unwrap(), 2);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unknown_extension() {
+        assert!(Format::from_path(Path::new("out.xlsx")).is_err());
+    }
+}

@@ -1,67 +1,176 @@
 # polydb-tui
 
-RDB(SQLite)와 도큐먼트 DB(MongoDB)를 하나의 터미널 UI에서 탐색하는 Rust 토이 프로젝트입니다.
+**하나의 터미널 UI로 SQL과 NoSQL 데이터베이스를 vim처럼 탐색합니다.**
+
+SQLite, PostgreSQL, MySQL, MariaDB, SQL Server, MongoDB, Redis를 같은 화면, 같은 키 조작으로 다룹니다.
+테이블은 표로, 도큐먼트는 접고 펼 수 있는 JSON 트리로 보여 줍니다.
 
 ```
-┌ Tables ──────────┐┌ SQL (Enter: 실행) ─────────────────────────┐
-│  orders          ││SELECT name, age FROM users WHERE age > 25 │
-│> users           │└───────────────────────────────────────────┘
-│                  │┌ Results: users ───────────────────────────┐
-│                  ││  name  age                                │
-│                  ││> kim   28                                 │
-│                  ││  lee   34                                 │
-└──────────────────┘└───────────────────────────────────────────┘
+┌ Tables (3) ──────────────┐┌ SQL ─────────────────────────────────────────────────────┐
+│  orders                  ││SELECT id, name, email FROM users WHERE age > 25          │
+│> users                   │└──────────────────────────────────────────────────────────┘
+│  wide                    │┌ Results users · 2/3 · col 2/3 name ─┐┌ Row ──────────────────┐
+│                          ││  id  name  email                    ││  id   : 2              │
+│                          ││  1   kim   kim@example.com          ││  name : lee            │
+│                          ││> 2   lee   lee@example.com          ││  email: lee@example.com│
+└──────────────────────────┘└─────────────────────────────────────┘└───────────────────────┘
+ NORMAL  RO  postgres://me:***@db.internal/app                       limit 100 · timeout 60s
+3 rows
 ```
 
-## 지원하는 DB
+## 특징
+
+- **vim 키 조작**: Normal/Insert 모드, `hjkl`, `gg`/`G`, 숫자 접두사(`5j`), `Ctrl-d`/`Ctrl-u`,
+  `:` 명령, `/` 검색과 `n`/`N`, `Ctrl-w` 창 이동, `yy` 복사, `za` 접기
+- **여러 DB를 한 화면에서**: 테이블과 도큐먼트를 같은 방식으로 탐색
+- **멈추지 않는 UI**: 모든 쿼리는 백그라운드에서 실행됩니다. `Esc`로 취소하고, 시간 제한이 있습니다.
+- **안전장치**: 읽기 전용 연결, `DROP`·`TRUNCATE`·`WHERE` 없는 `DELETE`/`UPDATE`는 실행 전에 확인
+- **결과 활용**: `:w result.csv`로 저장(CSV/TSV/JSON/JSONL), `yh`로 스프레드시트에 붙여넣기
+- **구조 보기**: `:desc`로 테이블 컬럼 정보를 보고, MongoDB는 샘플에서 필드 타입을 추론
+- **쿼리 히스토리**: `↑`/`↓`로 이전 쿼리 불러오기
+- **단일 바이너리**: OpenSSL 없이 rustls로 TLS를 처리해서, 의존성 없이 복사만 하면 실행됩니다.
+
+## 지원 데이터베이스
 
 | DB | 연결 문자열 | 쿼리 입력 |
 |---|---|---|
-| SQLite | `./file.db` 또는 `sqlite://./file.db` | SQL |
-| MongoDB | `mongodb://host:27017/dbname` | `find` 필터 JSON (예: `{"age": {"$gt": 20}}`) |
+| SQLite | `./file.db`, `sqlite://./file.db` | SQL |
+| PostgreSQL | `postgres://user:pw@host:5432/db` | SQL |
+| MySQL | `mysql://user:pw@host:3306/db` | SQL |
+| MariaDB | `mariadb://user:pw@host:3306/db` | SQL |
+| SQL Server | `mssql://user:pw@host:1433/db?trust_cert=true` | T-SQL |
+| MongoDB | `mongodb://host:27017/db`, `mongodb+srv://...` | `find` 필터 JSON (예: `{"age": {"$gt": 20}}`) |
+| Redis | `redis://host:6379/0` | Redis 명령 (예: `HGETALL user:1`) |
 
-MongoDB 결과는 왼쪽에 도큐먼트 목록, 오른쪽에 선택한 도큐먼트의 JSON으로 표시됩니다.
+## 설치
 
-## 실행
+### 미리 빌드된 바이너리
+
+[Releases](https://github.com/seanlee0923/polydb-tui/releases)에서 OS에 맞는 파일을 받아 압축을 풀고,
+`PATH`에 있는 디렉터리에 넣으세요. Linux(x86_64, aarch64, musl), macOS(Intel, Apple Silicon), Windows를 지원합니다.
 
 ```bash
-cargo run -- ./sample.db
-cargo run -- mongodb://localhost:27017/mydb
+tar xzf polydb-tui-*-x86_64-unknown-linux-musl.tar.gz
+sudo mv polydb-tui /usr/local/bin/
+```
+
+### cargo로 설치
+
+```bash
+cargo install --git https://github.com/seanlee0923/polydb-tui --locked
+```
+
+## 사용법
+
+```bash
+polydb-tui ./sample.db
+polydb-tui 'postgres://me:${PGPASSWORD}@localhost/app'
+polydb-tui --readonly mongodb://localhost:27017/app
+polydb-tui                     # 설정 파일의 연결 목록에서 선택
+```
+
+연결 문자열의 `${VAR}`는 환경 변수 값으로 바뀝니다. 비밀번호가 셸 히스토리에 남지 않도록 이 방식을 권장합니다.
+
+## 설정 파일
+
+`~/.config/polydb-tui/config.toml`에 연결 목록을 저장해 두면, 시작할 때 고를 수 있습니다.
+전체 예시는 [config.example.toml](config.example.toml)을 참고하세요.
+
+```toml
+[settings]
+limit = 100
+query_timeout_secs = 60
+history = true
+
+[[connections]]
+name = "prod (읽기 전용)"
+url = "postgres://readonly:${PROD_PG_PASSWORD}@db.internal/app?sslmode=require"
+readonly = true
 ```
 
 ## 키 바인딩
 
+실행 중에 `?`를 누르면 전체 목록이 나옵니다.
+
 | 키 | 동작 |
 |---|---|
-| `Tab` | 포커스 이동 (목록 → 쿼리 → 결과) |
-| `j`/`k`, `↑`/`↓` | 이동 |
-| `Enter` | 테이블/컬렉션 열기, 쿼리 실행 |
-| `/` 또는 `i` | 쿼리 입력 |
-| `Ctrl+U` | 쿼리 입력창 비우기 |
-| `Esc` | 쿼리 입력 종료 |
-| `J`/`K`, `PgDn`/`PgUp` | 도큐먼트 상세 스크롤 |
-| `r` | 목록 새로고침 |
-| `q`, `Ctrl+C` | 종료 |
+| `j` `k` `gg` `G` `12G` `Ctrl-d` `Ctrl-u` | 위아래 이동 (`5j`처럼 숫자 접두사 가능) |
+| `h` `l` `0` `$` | 테이블 컬럼 이동 (화면이 따라 스크롤) |
+| `Enter` | 테이블 열기 · 행 상세 보기 · 도큐먼트 트리로 이동 |
+| `Ctrl-h/j/k/l`, `Ctrl-w h/j/k/l`, `Tab` | 창 이동 |
+| `i` `a` `I` `A` → `Enter` | 쿼리 입력 후 실행 (`Esc`로 Normal 모드) |
+| `↑` `↓` / `Ctrl-p` `Ctrl-n` | 쿼리 히스토리 |
+| `yy` / `yc` / `yh` | 행·도큐먼트·값 복사 / 셀 복사 / 결과 전체를 TSV로 복사 |
+| `za` `zo` `zc` `zR` `zM` | 도큐먼트 트리 접기·펴기 |
+| `/pattern` `n` `N` | 검색 |
+| `D`, `:desc [table]` | 테이블 구조 보기 |
+| `:e <name>` | 테이블/컬렉션 열기 (앞부분만 써도 됨) |
+| `:w file.csv`, `:w! file.json` | 결과 저장 (`!`는 덮어쓰기) |
+| `:conn [url]` | 연결 선택 화면 / URL로 바로 연결 |
+| `:limit 500`, `:timeout 120` | 가져올 행 수 / 쿼리 시간 제한 변경 |
+| `Esc` | 실행 중인 쿼리 취소 |
+| `:q`, `q` | 종료 |
 
-## 구조
+## 안전장치
+
+- **읽기 전용 연결** (`readonly = true` 또는 `--readonly`): `INSERT`, `UPDATE`, `DELETE`, DDL,
+  `SELECT ... INTO`, `EXPLAIN ANALYZE` 같은 쓰기 쿼리를 실행 전에 막습니다.
+  Redis는 읽기 명령 허용 목록에 있는 명령만 실행할 수 있습니다.
+- **위험한 쿼리 확인**: `DROP`, `TRUNCATE`, `WHERE` 없는 `DELETE`/`UPDATE`, `ALTER ... DROP`,
+  `FLUSHALL` 등은 `y`를 눌러야 실행됩니다.
+- **쿼리 시간 제한과 취소**: 기본 60초입니다. SQLite는 실행 중인 쿼리를 실제로 중단하고,
+  나머지 DB는 연결을 끊어서 중단합니다.
+
+> 읽기 전용 모드는 실수를 막는 클라이언트 측 장치입니다. 운영 DB에는 읽기 권한만 있는 계정을 함께 쓰세요.
+> 자세한 내용은 [SECURITY.md](SECURITY.md)를 참고하세요.
+
+## 클립보드
+
+복사는 [OSC 52](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Operating-System-Commands)를
+사용합니다. SSH 너머에서도 동작하며 Windows Terminal, iTerm2, kitty, WezTerm, Alacritty 등에서 지원됩니다.
+tmux 안에서는 `~/.tmux.conf`에 다음 설정이 필요합니다.
+
+```
+set -g set-clipboard on
+```
+
+## 개발
+
+```bash
+cargo test                     # 단위 테스트 (DB 서버 불필요)
+cargo clippy --all-targets
+```
+
+실제 DB를 대상으로 하는 통합 테스트는 [dev/README.md](dev/README.md)를 참고하세요.
+`docker compose`로 모든 DB를 한 번에 띄울 수 있습니다. CI에서는 매 커밋마다 모든 DB를 대상으로 실행됩니다.
+
+- 최소 Rust 버전(MSRV): `Cargo.toml`의 `rust-version`
+- 릴리스: `Cargo.toml`의 버전과 같은 태그(`v0.1.0` 등)를 push하면 GitHub Actions가
+  모든 플랫폼용 바이너리를 빌드해서 Releases에 올립니다.
+
+### 구조
 
 ```
 src/
-├── main.rs          # 진입점, 이벤트 루프
-├── app.rs           # 앱 상태와 키 처리
-├── ui.rs            # ratatui 렌더링
-└── source/
-    ├── mod.rs       # DataSource trait, QueryResult
-    ├── sqlite.rs    # SQLite 구현 (rusqlite)
-    └── mongo.rs     # MongoDB 구현 (mongodb 공식 드라이버)
+├── main.rs        CLI 인자, 이벤트 루프
+├── app.rs         앱 상태, vim 키 처리, 백그라운드 작업
+├── ui.rs          ratatui 렌더링
+├── input.rs       한 줄 편집기 (vim 모션)
+├── tree.rs        JSON 트리 펼치기
+├── safety.rs      읽기 전용/위험 쿼리 판별
+├── history.rs     쿼리 히스토리
+├── export.rs      CSV/JSON 내보내기
+├── clipboard.rs   OSC 52 복사
+├── config.rs      설정 파일
+└── source/        DB별 구현 (DataSource trait)
+    ├── sql.rs     SQLite / PostgreSQL / MySQL / MariaDB (sqlx)
+    ├── mssql.rs   SQL Server (tiberius)
+    ├── mongo.rs   MongoDB
+    └── redis.rs   Redis
 ```
 
 새 DB를 추가하려면 `DataSource` trait을 구현하고 `source::connect`에 연결 문자열 분기를 추가하면 됩니다.
 
-## 로드맵
+## 라이선스
 
-- [ ] PostgreSQL / MySQL 지원 (`sqlx`)
-- [ ] 연결 설정 파일 (`config.toml`, gitignore 처리됨)
-- [ ] 도큐먼트 트리 뷰 (필드 접기/펴기)
-- [ ] 넓은 테이블 가로 스크롤
-- [ ] 쿼리 실행 중 UI가 멈추지 않도록 백그라운드 실행
+[MIT](LICENSE-MIT) 또는 [Apache-2.0](LICENSE-APACHE) 중 원하는 쪽을 선택해서 사용할 수 있습니다.
