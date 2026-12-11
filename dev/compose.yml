@@ -14,7 +14,7 @@ services:
       POSTGRES_USER: polydb
       POSTGRES_PASSWORD: polydb_dev_only
       POSTGRES_DB: polydb_dev
-    ports: ["55432:5432"]
+    ports: ["127.0.0.1:55432:5432"]
     volumes:
       - ./seed/postgres:/docker-entrypoint-initdb.d:ro
     healthcheck:
@@ -28,7 +28,7 @@ services:
     environment:
       MYSQL_ROOT_PASSWORD: polydb_dev_only
       MYSQL_DATABASE: polydb_dev
-    ports: ["53306:3306"]
+    ports: ["127.0.0.1:53306:3306"]
     volumes:
       - ./seed/mysql:/docker-entrypoint-initdb.d:ro
     healthcheck:
@@ -43,7 +43,7 @@ services:
     environment:
       MARIADB_ROOT_PASSWORD: polydb_dev_only
       MARIADB_DATABASE: polydb_dev
-    ports: ["53307:3306"]
+    ports: ["127.0.0.1:53307:3306"]
     volumes:
       - ./seed/mysql:/docker-entrypoint-initdb.d:ro
     healthcheck:
@@ -57,7 +57,7 @@ services:
     environment:
       # initdb.d 스크립트의 기본 db
       MONGO_INITDB_DATABASE: polydb_dev
-    ports: ["57017:27017"]
+    ports: ["127.0.0.1:57017:27017"]
     volumes:
       - ./seed/mongo:/docker-entrypoint-initdb.d:ro
     healthcheck:
@@ -68,7 +68,7 @@ services:
 
   redis:
     image: redis:7
-    ports: ["56379:6379"]
+    ports: ["127.0.0.1:56379:6379"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -84,7 +84,7 @@ services:
       MSSQL_PID: Developer
       # SQL Server 복잡도 규칙(대/소문자, 숫자, 기호)을 만족하는 개발 전용 비밀번호
       MSSQL_SA_PASSWORD: PolyDb_Dev_Only_1
-    ports: ["51433:1433"]
+    ports: ["127.0.0.1:51433:1433"]
     healthcheck:
       test:
         - CMD-SHELL
